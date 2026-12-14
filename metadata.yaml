@@ -3,8 +3,15 @@ display_name: "刚才那张图"
 desc: "让你的 AI 为 AstrBot 原生群聊感知中的图片保留提取码，并支持查看/发送 QQ 用户与群高清头像，不另建聊天历史。"
 short_desc: "按需取回群聊感知原图与 QQ/群头像，支持原图转发。"
 version: "0.3.0"
-astrbot_version: ">=4.26.1"
+astrbot_version: ">=4.29.4"
 author: "羊膜大人"
 repo: "https://github.com/zjj1280637679-ship-it/astrbot_plugin_group_context_image_locator"
+tags:
+  - 群聊搜图
+  - 上下文看图
+  - QQ头像
+  - 多模态
+  - NapCat
+  - LLM工具
 support_platforms:
   - aiocqhttp
