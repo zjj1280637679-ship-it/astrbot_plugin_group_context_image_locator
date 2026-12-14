@@ -1,95 +1,112 @@
-# 群聊图片定位与原图转发
+<div align="center">
 
-让你的 AI 在 AstrBot 原生群聊感知里看到图片描述与提取码，需要时再取回原图、查看细节或转发。插件不建立第二套聊天历史，也不要求安装图片生成或聊天记录搜索插件。
+<img src="./logo.png" width="116" height="116" alt="刚才那张图 Logo" />
 
-交流与反馈：**QQ 群 916646029**
+# 🔎 刚才那张图 (`astrbot_plugin_group_context_image_locator`)
 
-## 你会得到什么
+**主代理统一的聊天视觉资产入口：按需取回群聊感知近期原图 (`ctximg:`) + 高清 QQ 用户/群头像 (`qq_avatar:` / `group_avatar:`)，支持看图审查与无损原文件转发**
 
-- 群聊中的图片先由 AstrBot 原生感知照常描述，再附上一枚 `ctximg:` 提取码。
-- AI 只有确实要看图时才读取原图，普通文字回合不会承担图片负担。
-- 一次最多按顺序处理多张图片；某一张失效不会阻断同批其他图片。
-- 转发可选聊天图片或原文件：聊天图片可能被 QQ 压缩，原文件不压缩。
-- 默认只在当前有效请求含提取码时暴露两个工具，减少无关工具上下文。
+[![Version](https://img.shields.io/badge/version-v0.3.0-3b82f6?style=flat-square)](https://github.com/zjj1280637679-ship-it/astrbot_plugin_group_context_image_locator)
+[![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.26.1-10b981?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
+[![Platform](https://img.shields.io/badge/Platform-aiocqhttp%20%2F%20OneBot%20v11-8b5cf6?style=flat-square)](https://github.com/zjj1280637679-ship-it/astrbot_plugin_group_context_image_locator)
+[![LLM Tools](https://img.shields.io/badge/LLM%20Tools-1%20统一入口-f59e0b?style=flat-square)](#核心工作流与统一工具契约)
+[![License](https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square)](LICENSE)
 
-## 工作流与工具卡
+</div>
 
-群聊感知中会出现类似内容：
+---
 
-```text
-[Image: 一张带文字的截图] [该图片提取码=ctximg:0123456789abcdef]
+## ✨ 为什么要做「刚才那张图」？
+
+开启 AstrBot 原生群聊感知后，AI 能看到“刚才群友发了一张带表格的截图”，但真到细节追问或原图转发时常常捉襟见肘：
+1. **只有文字摘要，看不清细节**：原生群聊感知为了省 Token 只保留简短图片描述，问“第二列写的啥”就答不上来；
+2. **转发变糊图**：普通消息转发容易被 QQ 二次压缩，动态 GIF 或高分辨率截图直接失真；
+3. **头像取图零散**：想“看看我的头像”“把群头像发我原图”或者“拿刚才那张图 + 他的头像一起做二创”，过去要拼好几个分散插件；
+4. **不该建第二套聊天库**：为了看几张近期图另建一套庞大的聊天记录数据库，既重又容易产生隐私残留。
+
+**刚才那张图 v0.3.0** 依托 AstrBot 官方钩子，在不建立第二套聊天历史的前提下，用一个极简的统一工具 **`qq_context_image`** 同时接管 **群聊近期原图** 与 **QQ/群高清头像**，平时文字回合零视觉负担，需要时毫秒级精准取回！
+
+---
+
+## 🔄 核心工作流与统一工具契约
+
+```mermaid
+flowchart LR
+    G["💬 群聊消息含图片"] --> S["📌 原生群聊感知前暂存<br/>[该图片提取码=ctximg:16位hex]"]
+    S --> T["🤖 主 AI 调用 qq_context_image(refs, action, delivery)"]
+    A["👤 头像寻址<br/>qq_avatar:* / group_avatar:*"] --> T
+    T --> K{"action?"}
+    K -- "inspect (先看图)" --> I["👁️ CallToolResult(ImageContent)<br/>原图直入 Vision · Core 自动接管缓存"]
+    K -- "send (直发)" --> D{"delivery?"}
+    D -- "inline" --> B["🖼️ 聊天气泡图片发送"]
+    D -- "original_file" --> F["📦 无损原文件发送 (保真 GIF/原图)"]
 ```
 
-模型工具遵守以下紧凑契约：
+### 传统方案 vs 刚才那张图 v0.3.0
+
+| 维度 | 仅靠原生群聊感知 / 分散插件 | 🔎 刚才那张图 v0.3.0 |
+|---|---|---|
+| **普通文字回合开销** | 全量带图吃爆 Vision Token | **平时仅留简短提取码，按需才读原图** |
+| **统一视觉入口** | 群图、用户头像、群头像各管各的 | **单工具 `qq_context_image` 混排寻址**，严格保序 |
+| **头像隐私与隔离** | 容易落盘明文 QQ 文件名或跨群枚举 | **独立 `avatar_cache/` 内容寻址 + 三维权限矩阵 + NapCat 本群成员核验** |
+| **动态图 / 原图保真** | 聊天气泡发送易被压缩 | 支持 **`original_file` 原文件无损转发**，自动识别多帧动态 GIF |
+| **下载与路径安全** | 易受重定向 SSRF 或暴露宿主机目录 | **`qlogo.cn` 7 域逐跳零信任 + 8 MiB 流式限流**，零 `local_path` 暴露 |
+
+### 统一寻址语法速查
 
 ```text
-h ::= 16位十六进制
-r ::= "ctximg:" + h | h
-R ::= [r1,...,rn], 1 <= n <= N
-
-resolve_context_images(R)
-  -> 与 R 同序的读取结果；不向聊天发送
-
-forward_context_images(R, d)
-  d ::= "inline" | "original_file"
-  -> 按 R 顺序真实发送到当前聊天
+qq_context_image(
+  refs     = ["ctximg:0123456789abcdef", "qq_avatar:sender", "group_avatar:current"],
+  action   = "inspect" | "send",         # 看图审查 / 直接发送到当前会话
+  delivery = "inline"  | "original_file" # 聊天气泡 / 无损原文件
+)
 ```
 
-已知提取码并且只想转发时可以直接发送；需要先看图或按内容挑选时，先读取再发送。
+- **群聊近期原图**：`ctximg:<16位十六进制>`（自动附在原生群聊感知图片描述旁）
+- **QQ 用户头像**：`qq_avatar:sender`（发送者）/ `qq_avatar:self`（机器人自己）/ `qq_avatar:reply`（被回复者）/ `qq_avatar:at`（被 @ 成员，自动排除机器人自己）/ `qq_avatar:<QQ号>`
+- **QQ 群头像**：`group_avatar:current`（当前群）/ `group_avatar:<群号>`（仅超管可跨群）
 
-## 安装与启用
+---
 
-1. 在 AstrBot 插件管理中使用仓库 URL 安装，或上传精简 ZIP。
-2. 确认平台是 `aiocqhttp`，AstrBot 版本满足 `>=4.26.1`（不设版本上限）。
-3. 在 AstrBot 配置中启用群聊上下文感知；只有 `group_icl_enable=true` 时插件才缓存群图和附加提取码。图片描述模型可选。
-4. 保存插件配置并重载插件。
-
-仓库地址：
-
-```text
-https://github.com/zjj1280637679-ship-it/astrbot_plugin_group_context_image_locator
-```
-
-## 你可以这样说
+## 💬 你可以这样说
 
 - “看看刚才那张带表格的图，告诉我第二列写了什么。”
 - “把刚才那两张图按原文件转发回来。”
-- “只转发那张蓝色背景的图。”
+- “看看我的高清头像，顺便把群头像按原文件发出来。”
+- “只转发刚才那张蓝色背景的图。”
 
-自然语言由 AstrBot 主 Agent 理解；插件只执行明确的提取码读取或发送，不猜测你的用途。
+---
 
-## 配置
+## ⚙️ 配置项速查
 
 | 配置项 | 默认值 | 作用 |
-| --- | ---: | --- |
-| `max_images_per_call` | `5` | 单次最多读取或发送的图片数，范围 1–20 |
-| `max_capture_images_per_message` | `10` | 单条消息最多缓存并标记的图片数，范围 1–50 |
-| `max_capture_image_mb` | `32` | 单张缓存与模型读取上限，范围 1–128 MiB |
-| `only_expose_when_referenced` | `true` | 当前请求没有提取码时隐藏工具 |
-| `retention_hours` | `168` | 定位记录与原图缓存保留小时数；0 表示不按时间清理 |
-| `max_cache_mb` | `1024` | 本插件缓存空间上限；0 表示不按空间清理 |
-| `cleanup_interval_seconds` | `3600` | 清理检查间隔，范围 60–86400 秒 |
+|---|---|---|
+| `max_images_per_call` | `5` | 单次最多读取或发送的图片数（范围 1~20） |
+| `max_capture_images_per_message` | `10` | 单条群消息最多缓存并标记的图片数（范围 1~50） |
+| `max_capture_image_mb` | `32` | 单张群图缓存与模型读取上限（范围 1~128 MiB） |
+| `only_expose_when_referenced` | `false` | 设为 `true` 时仅在请求含提取码或头像关键词时暴露工具；默认 `false` 保持主代理静态工具前缀稳守 KV Cache |
+| `enable_qq_avatar` | `true` | 是否启用 `qq_avatar:` 与 `group_avatar:` 高清头像取回能力 |
+| `retention_hours` | `168` | 群图定位记录与原图缓存保留小时数（0 表示不按时间清理） |
+| `max_cache_mb` | `1024` | 群图缓存空间上限（0 表示不按空间清理） |
+| `cleanup_interval_seconds` | `3600` | 缓存清理检查间隔（范围 60~86400 秒） |
 
-## 边界、隐私与失败语义
+---
 
-- 插件使用 AstrBot 官方消息事件、LLM 请求和工具钩子，不需要修改 AstrBot 核心。
-- 临时提取码标记在原生群聊感知记录前加入，并由低优先级清理器移除；若其他插件在两阶段之间强制终止事件，当前事件里的临时标记可能保留到该事件对象释放，但不会写入主对话历史。
-- 原图只保存在本插件数据目录，插件没有独立上传后端，也不会写入插件源码目录。AI 调用读取工具时，原图会作为工具图片交给 AstrBot 当前配置的模型提供商处理。
-- 未启用原生群聊感知时不缓存图片。单条消息图片数和单图大小在读入插件内存、写入缓存前受配置边界约束。
-- 提取码按平台实例、机器人账号和群隔离，不能跨群读取。
-- `inline` 是一次真实聊天图片发送；`original_file` 是一次真实文件发送。
-- 缓存缺失、过期或下载失败会返回结构化 `unavailable`，不会伪造图片，也不会阻断同批可用项。
-- 插件不会调用图片生成 API，不管理任何图片模型额度或次数。
-- 真实转发统一使用 AstrBot 公共 `event.send` 路由；返回的 `message_id` 可能为空，但发送成败会如实报告。
+## 📦 安装与启用
 
-## 独立性
+1. 在 AstrBot 插件管理中使用仓库 URL 安装：`https://github.com/zjj1280637679-ship-it/astrbot_plugin_group_context_image_locator`
+2. 确认运行环境为 AstrBot `>=4.26.1`（QQ 头像功能依赖 `aiocqhttp` / OneBot v11 平台）。
+3. 在 AstrBot 配置中启用原生群聊上下文感知（`group_icl_enable=true`），保存配置并重载插件即可。
 
-本插件拥有自己的存储、提取码域和发送路径。它不导入、不调用、不共享其他图片、搜索或素材插件的内部状态。多插件同时安装时，只由主 Agent 分别调用各自公开工具。
+---
 
-## 验证
+## 🛡️ 边界、隐私与安全防线
 
-发布前应至少通过：单元测试、公开 AstrBot 钩子契约检查、秘密扫描、精简包文件白名单、ZIP 根布局和 16MB 大小限制检查。测试不会自动发送 QQ 消息。
+- **双存储物理隔离**：群图缓存（`store.py` SQLite + `blobs/`）与头像缓存（`avatar.py` 独立 `avatar_cache/`，短 TTL 300s、上限 64 MiB）严格分离；磁盘仅落 SHA-256 内容寻址文件，**零明文 QQ 号或群号文件名**。
+- **三维权限矩阵**：群聊普通成员仅限本群头像与经 NapCat `get_group_member_info` 核实的本群成员头像；私聊普通用户仅限 `sender`/`self`/`reply`；超管允许跨群查询。
+- **逐跳 SSRF 零信任**：头像拉取强制 `allow_redirects=False` 手动最多 2 跳，每跳校验 `https` + 端口 `443` + `qlogo.cn` 7 域白名单 + 流式 `8 MiB` 硬上限 + 魔数头校验。
+- **零宿主机路径暴露**：工具返回结果不包含插件内部 `local_path`，由 AstrBot 核心 `tool_image_cache` 自动接管下游文件路径。
 
-## 许可
-
-本项目采用 GNU Affero General Public License v3.0 或更高版本，见 `LICENSE`。
+> 📘 完整接口契约、三维权限矩阵与两轮红蓝对抗 ADR 决策记录请参阅：[TECH_SPEC.md](./TECH_SPEC.md)。
+>
+> 📄 本项目采用 GNU Affero General Public License v3.0 或更高版本开源，详见 [LICENSE](./LICENSE)。
