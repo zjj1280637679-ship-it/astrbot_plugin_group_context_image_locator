@@ -28,8 +28,9 @@ from .store import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_group_context_image_locator"
-TOOL_NAME = "resolve_context_images"
-FORWARD_TOOL_NAME = "forward_context_images"
+TOOL_NAME = "qq_context_image"
+LEGACY_RESOLVE_TOOL_NAME = "resolve_context_images"
+LEGACY_FORWARD_TOOL_NAME = "forward_context_images"
 LOCATOR_RE = re.compile(r"\bctximg:[0-9a-f]{16}\b")
 LOCATOR_SUFFIX_RE = re.compile(r"[0-9a-f]{16}")
 CONTEXT_MARKERS_EXTRA = "_group_context_image_locator_markers"
@@ -139,31 +140,45 @@ class GroupContextImageLocatorPlugin(star.Star):
         # A fail-safe for hosts or plugins that stop the normal message-handler chain
         # before the priority=-1 cleanup handler runs.
         _clear_staged_markers(event)
-        if not self._config_bool("only_expose_when_referenced", True):
+        if not self._config_bool("only_expose_when_referenced", False):
             return
         if _request_contains_locator(req):
             return
         if req.func_tool:
             req.func_tool.remove_tool(TOOL_NAME)
-            req.func_tool.remove_tool(FORWARD_TOOL_NAME)
+            req.func_tool.remove_tool(LEGACY_RESOLVE_TOOL_NAME)
+            req.func_tool.remove_tool(LEGACY_FORWARD_TOOL_NAME)
 
     @filter.llm_tool(name=TOOL_NAME)
+    async def qq_context_image(
+        self,
+        event: AstrMessageEvent,
+        refs: list[str] | None = None,
+        action: str = "inspect",
+        delivery: str = "inline",
+    ) -> CallToolResult:
+        """按群聊感知提取码（ctximg:<16位hex>）查看原图或发回当前聊天。
+
+        仅用于上下文中带有「提取码=ctximg:...」的近期图片；无提取码或翻更早历史图片请用 find_qq_images/search_qq_history。
+
+        Args:
+            refs(list[string]): 按顺序填写群聊感知提取码（如 ["ctximg:0123456789abcdef"]）。
+            action(string): "inspect"=取回原图供模型本轮查看，不发送（默认）；"send"=把图片真实发送到当前聊天。
+            delivery(string): action="send" 生效。"inline"=聊天气泡图片（可能压缩，默认）；"original_file"=原文件无损发送。
+        """
+        act = str(action or "inspect").strip().lower()
+        if act in ("inspect", "resolve", "view", "look", "查看"):
+            return await self.resolve_context_images(event, refs=refs)
+        if act in ("send", "forward", "发送", "转发"):
+            return await self.forward_context_images(event, refs=refs, delivery=delivery)
+        return _error_result(f"action 只能是 inspect 或 send，收到 '{action}'。")
+
     async def resolve_context_images(
         self,
         event: AstrMessageEvent,
         refs: list[str] | None = None,
     ) -> CallToolResult:
-        """按群聊感知提取码取回原图供本轮模型查看；本工具不向聊天发送图片。
-
-        契约：h ::= 16 位十六进制；r ::= "ctximg:" + h | h；
-        R ::= [r1,...,rn]，1 <= n <= N；resolve(R) -> 与 R 同序的 results。
-        status=resolved => 同一结果中附带对应原图；status=unavailable => 不附图。
-        r 仅来自群聊感知图片描述中的“提取码=...”，
-        r 不属于当前消息临时 ID、QQ file_id、"current" 或外部图片生成插件提取码域。
-
-        Args:
-            refs(list[string]): R；按需要查看的顺序填写群聊感知提取码。
-        """
+        """内部取回原图供本轮模型查看（供 qq_context_image 复用）。"""
         max_images = self._bounded_int(
             self.config.get("max_images_per_call", 5),
             1,
@@ -300,26 +315,13 @@ class GroupContextImageLocatorPlugin(star.Star):
             isError=not resolved_images,
         )
 
-    @filter.llm_tool(name=FORWARD_TOOL_NAME)
     async def forward_context_images(
         self,
         event: AstrMessageEvent,
         refs: list[str] | None = None,
         delivery: str = "inline",
     ) -> CallToolResult:
-        """按群聊感知提取码把图片发送到当前聊天；本工具会产生真实发送。
-
-        契约：r 与 R 的定义同 resolve_context_images；
-        d ::= "inline" | "original_file"；forward(R,d) -> {sent, results}。
-        d=inline => 作为聊天图片发送，QQ 可能压缩；
-        d=original_file => 作为原文件发送，不压缩。
-        只需转发已知 r 时可直接调用；需要先看图或按内容选择时，先 resolve(R)。
-        r 不属于当前消息临时 ID、QQ file_id、"current" 或外部图片生成插件提取码域。
-
-        Args:
-            refs(list[string]): R；按实际发送顺序填写群聊感知提取码。
-            delivery(string): d；inline 或 original_file。
-        """
+        """内部按提取码把图片发送到当前聊天（供 qq_context_image 复用）。"""
         mode = str(delivery or "inline").strip().lower()
         if mode not in {"inline", "original_file"}:
             return _error_result("delivery 只能是 inline 或 original_file。")

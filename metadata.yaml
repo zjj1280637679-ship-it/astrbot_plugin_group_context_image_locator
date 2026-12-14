@@ -1,5 +1,5 @@
 name: astrbot_plugin_group_context_image_locator
-display_name: "群聊图片定位与原图转发"
+display_name: "刚才那张图"
 desc: "让你的 AI 为 AstrBot 原生群聊感知中的图片保留提取码，需要时再取回、查看或按原图转发，不另建聊天历史。"
 short_desc: "让 AI 按需取回群聊感知图片，并支持原图转发。"
 version: "0.2.0"

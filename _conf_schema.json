@@ -18,10 +18,10 @@
     "hint": "范围 1 到 128；在整图读入插件内存前检查本地文件大小。"
   },
   "only_expose_when_referenced": {
-    "description": "仅在当前请求出现图片提取码时暴露工具",
+    "description": "仅在当前请求出现图片提取码时暴露工具（关闭可大幅提高 Prompt Cache 命中率）",
     "type": "bool",
-    "default": true,
-    "hint": "推荐开启。避免没有群聊感知图片时占用工具描述上下文。"
+    "default": false,
+    "hint": "推荐关闭以保持工具前缀恒定，避免群聊有图/无图切换导致整段 KV Cache 失效。"
   },
   "retention_hours": {
     "description": "原图定位记录保留时长（小时）",
