@@ -19,6 +19,16 @@ from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import StarTools
 from mcp.types import CallToolResult, ImageContent, TextContent
 
+from .avatar import (
+    AvatarCache,
+    AvatarError,
+    AvatarFetcher,
+    ResolvedAvatarTarget,
+    avatar_semantic_filename,
+    expand_and_authorize_avatar_ref,
+    is_avatar_ref,
+    text_mentions_avatar,
+)
 from .store import (
     IMAGE_FORMAT_UNRECOGNIZED_ERROR,
     IMAGE_TOO_LARGE_ERROR,
@@ -47,6 +57,8 @@ class GroupContextImageLocatorPlugin(star.Star):
         self.config = config
         data_root = Path(StarTools.get_data_dir(PLUGIN_NAME))
         self.store = ImageLocatorStore(data_root)
+        self.avatar_cache = AvatarCache(data_root / "avatar_cache")
+        self.avatar_fetcher = AvatarFetcher(self.avatar_cache)
         self._locator_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
@@ -142,7 +154,9 @@ class GroupContextImageLocatorPlugin(star.Star):
         _clear_staged_markers(event)
         if not self._config_bool("only_expose_when_referenced", False):
             return
-        if _request_contains_locator(req):
+        if _request_contains_locator(
+            req, allow_avatar_keywords=self._config_bool("enable_qq_avatar", True)
+        ):
             return
         if req.func_tool:
             req.func_tool.remove_tool(TOOL_NAME)
@@ -157,14 +171,12 @@ class GroupContextImageLocatorPlugin(star.Star):
         action: str = "inspect",
         delivery: str = "inline",
     ) -> CallToolResult:
-        """按群聊感知提取码（ctximg:<16位hex>）查看原图或发回当前聊天。
-
-        仅用于上下文中带有「提取码=ctximg:...」的近期图片；无提取码或翻更早历史图片请用 find_qq_images/search_qq_history。
+        """查看或发送近期群图（ctximg:<16位hex>）及 QQ 用户/群头像。
 
         Args:
-            refs(list[string]): 按顺序填写群聊感知提取码（如 ["ctximg:0123456789abcdef"]）。
-            action(string): "inspect"=取回原图供模型本轮查看，不发送（默认）；"send"=把图片真实发送到当前聊天。
-            delivery(string): action="send" 生效。"inline"=聊天气泡图片（可能压缩，默认）；"original_file"=原文件无损发送。
+            refs(list[string]): 顺序填写引用：ctximg:<16位hex>、qq_avatar:sender|self|reply|at|<5-11位QQ号>、group_avatar:current|<5-12位群号>。
+            action(string): "inspect"=取回原图供本轮查看（默认）；"send"=发回当前聊天。
+            delivery(string): action="send" 生效。"inline"=聊天图片（默认）；"original_file"=原文件无损发送。
         """
         act = str(action or "inspect").strip().lower()
         if act in ("inspect", "resolve", "view", "look", "查看"):
@@ -173,12 +185,74 @@ class GroupContextImageLocatorPlugin(star.Star):
             return await self.forward_context_images(event, refs=refs, delivery=delivery)
         return _error_result(f"action 只能是 inspect 或 send，收到 '{action}'。")
 
+    async def _build_ordered_items(
+        self,
+        event: AstrMessageEvent,
+        normalized_refs: list[str],
+        max_images: int,
+    ) -> tuple[list[tuple[str, Any]], bool]:
+        """Build ordered list of ('ctximg', ImageLookup) and ('avatar', ResolvedAvatarTarget)."""
+        scope = _scope_for_event(event)
+        enable_avatar = self._config_bool("enable_qq_avatar", True)
+
+        valid_ctx_refs = [ref for ref in normalized_refs if LOCATOR_RE.fullmatch(ref)]
+        ctx_lookups = (
+            await asyncio.to_thread(self.store.resolve_many, scope, valid_ctx_refs)
+            if valid_ctx_refs
+            else []
+        )
+        ctx_iter = iter(ctx_lookups)
+
+        items: list[tuple[str, Any]] = []
+        truncated = False
+        for ref in normalized_refs:
+            remaining = max_images - len(items)
+            if remaining <= 0:
+                truncated = True
+                break
+            if LOCATOR_RE.fullmatch(ref):
+                items.append(("ctximg", next(ctx_iter)))
+            elif is_avatar_ref(ref):
+                if not enable_avatar:
+                    items.append(
+                        (
+                            "avatar",
+                            ResolvedAvatarTarget(
+                                original_ref=ref,
+                                canonical_ref=ref,
+                                kind="qq_avatar" if ref.startswith("qq_avatar:") else "group_avatar",
+                                target_id="",
+                                verified=False,
+                                error="插件配置已关闭 QQ 头像拉取功能（enable_qq_avatar=false）。",
+                            ),
+                        )
+                    )
+                    continue
+                targets, was_trunc = await expand_and_authorize_avatar_ref(
+                    self.context, event, ref, remaining_slots=remaining
+                )
+                if was_trunc:
+                    truncated = True
+                for t in targets:
+                    if len(items) >= max_images:
+                        truncated = True
+                        break
+                    items.append(("avatar", t))
+            else:
+                items.append(
+                    (
+                        "ctximg",
+                        ImageLookup(ref, None, None, "", None, "引用格式不正确"),
+                    )
+                )
+        return items, truncated
+
     async def resolve_context_images(
         self,
         event: AstrMessageEvent,
         refs: list[str] | None = None,
     ) -> CallToolResult:
-        """内部取回原图供本轮模型查看（供 qq_context_image 复用）。"""
+        """内部取回原图/头像供本轮模型查看（供 qq_context_image 复用）。"""
         max_images = self._bounded_int(
             self.config.get("max_images_per_call", 5),
             1,
@@ -187,32 +261,84 @@ class GroupContextImageLocatorPlugin(star.Star):
         )
         normalized_refs = _normalize_refs(refs)
         if not normalized_refs:
-            return _error_result("至少需要一个 ctximg 提取码。")
+            return _error_result("至少需要一个图片或头像引用（ctximg:/qq_avatar:/group_avatar:）。")
         if len(normalized_refs) > max_images:
             return _error_result(
-                f"一次最多读取 {max_images} 张图片；本次收到 {len(normalized_refs)} 个提取码。"
+                f"一次最多读取 {max_images} 张图片；本次收到 {len(normalized_refs)} 个引用。"
             )
 
         scope = _scope_for_event(event)
-        valid_refs = [ref for ref in normalized_refs if LOCATOR_RE.fullmatch(ref)]
-        valid_lookups = await asyncio.to_thread(
-            self.store.resolve_many,
-            scope,
-            valid_refs,
+        avatar_ttl = self._bounded_int(
+            self.config.get("avatar_cache_ttl_seconds", 300),
+            30,
+            3600,
+            300,
         )
-        valid_lookup_iter = iter(valid_lookups)
-        lookups = [
-            next(valid_lookup_iter)
-            if LOCATOR_RE.fullmatch(ref)
-            else ImageLookup(ref, None, None, "", None, "提取码格式不正确")
-            for ref in normalized_refs
-        ]
+        ordered_items, truncated = await self._build_ordered_items(
+            event, normalized_refs, max_images
+        )
 
         manifest: list[dict[str, Any]] = []
         content: list[TextContent | ImageContent] = []
-        resolved_images: list[tuple[ImageLookup, bytes]] = []
+        resolved_images: list[tuple[str, bytes]] = []
         image_ordinal = 0
-        for lookup in lookups:
+        for item_type, item in ordered_items:
+            if item_type == "avatar":
+                target: ResolvedAvatarTarget = item
+                if target.error:
+                    manifest.append(
+                        {
+                            "ref": target.canonical_ref,
+                            "kind": target.kind,
+                            "status": "unavailable",
+                            "error": target.error,
+                        }
+                    )
+                    continue
+                try:
+                    cached, data = await self.avatar_fetcher.fetch(
+                        target.kind,
+                        target.target_id,
+                        session_scope=scope,
+                        ttl_seconds=avatar_ttl,
+                    )
+                except AvatarError as exc:
+                    manifest.append(
+                        {
+                            "ref": target.canonical_ref,
+                            "kind": target.kind,
+                            "status": "unavailable",
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+                except Exception as exc:
+                    manifest.append(
+                        {
+                            "ref": target.canonical_ref,
+                            "kind": target.kind,
+                            "status": "unavailable",
+                            "error": _safe_error(exc, "拉取头像失败"),
+                        }
+                    )
+                    continue
+                resolved_images.append((cached.mime_type, data))
+                image_ordinal += 1
+                entry: dict[str, Any] = {
+                    "ref": target.canonical_ref,
+                    "kind": target.kind,
+                    "status": "resolved",
+                    "image_ordinal": image_ordinal,
+                    "mime_type": cached.mime_type,
+                    "size": cached.size,
+                    "sha256": cached.blob_hash,
+                    "is_animated": cached.is_animated,
+                    "verified": target.verified,
+                }
+                manifest.append(entry)
+                continue
+
+            lookup: ImageLookup = item
             if lookup.image is None:
                 manifest.append(
                     {
@@ -280,7 +406,7 @@ class GroupContextImageLocatorPlugin(star.Star):
                 )
                 continue
 
-            resolved_images.append((lookup, data))
+            resolved_images.append((lookup.image.mime_type, data))
             image_ordinal += 1
             manifest.append(
                 {
@@ -293,25 +419,27 @@ class GroupContextImageLocatorPlugin(star.Star):
                 }
             )
 
+        payload: dict[str, Any] = {"results": manifest}
+        if truncated:
+            payload["truncated"] = True
         content.append(
             TextContent(
                 type="text",
-                text=json.dumps({"results": manifest}, ensure_ascii=False),
+                text=json.dumps(payload, ensure_ascii=False),
             )
         )
-        for lookup, data in resolved_images:
-            assert lookup.image is not None
+        for mime_type, data in resolved_images:
             content.append(
                 ImageContent(
                     type="image",
                     data=base64.b64encode(data).decode("ascii"),
-                    mimeType=lookup.image.mime_type,
+                    mimeType=mime_type,
                 )
             )
 
         return CallToolResult(
             content=content,
-            structuredContent={"results": manifest},
+            structuredContent=payload,
             isError=not resolved_images,
         )
 
@@ -321,7 +449,7 @@ class GroupContextImageLocatorPlugin(star.Star):
         refs: list[str] | None = None,
         delivery: str = "inline",
     ) -> CallToolResult:
-        """内部按提取码把图片发送到当前聊天（供 qq_context_image 复用）。"""
+        """内部按提取码或头像引用把图片发送到当前聊天（供 qq_context_image 复用）。"""
         mode = str(delivery or "inline").strip().lower()
         if mode not in {"inline", "original_file"}:
             return _error_result("delivery 只能是 inline 或 original_file。")
@@ -330,26 +458,105 @@ class GroupContextImageLocatorPlugin(star.Star):
         )
         normalized_refs = _normalize_refs(refs)
         if not normalized_refs:
-            return _error_result("至少需要一个 ctximg 提取码。")
+            return _error_result("至少需要一个图片或头像引用（ctximg:/qq_avatar:/group_avatar:）。")
         if len(normalized_refs) > max_images:
             return _error_result(
-                f"一次最多发送 {max_images} 张图片；本次收到 {len(normalized_refs)} 个提取码。"
+                f"一次最多发送 {max_images} 张图片；本次收到 {len(normalized_refs)} 个引用。"
             )
 
         scope = _scope_for_event(event)
-        valid_refs = [ref for ref in normalized_refs if LOCATOR_RE.fullmatch(ref)]
-        valid_lookups = await asyncio.to_thread(self.store.resolve_many, scope, valid_refs)
-        valid_lookup_iter = iter(valid_lookups)
-        lookups = [
-            next(valid_lookup_iter)
-            if LOCATOR_RE.fullmatch(ref)
-            else ImageLookup(ref, None, None, "", None, "提取码格式不正确")
-            for ref in normalized_refs
-        ]
+        avatar_ttl = self._bounded_int(
+            self.config.get("avatar_cache_ttl_seconds", 300),
+            30,
+            3600,
+            300,
+        )
+        ordered_items, truncated = await self._build_ordered_items(
+            event, normalized_refs, max_images
+        )
 
         manifest: list[dict[str, Any]] = []
         sent = 0
-        for lookup in lookups:
+        for item_type, item in ordered_items:
+            if item_type == "avatar":
+                target: ResolvedAvatarTarget = item
+                if target.error:
+                    manifest.append(
+                        {
+                            "ref": target.canonical_ref,
+                            "kind": target.kind,
+                            "status": "unavailable",
+                            "error": target.error,
+                        }
+                    )
+                    continue
+                try:
+                    cached, _data = await self.avatar_fetcher.fetch(
+                        target.kind,
+                        target.target_id,
+                        session_scope=scope,
+                        ttl_seconds=avatar_ttl,
+                    )
+                except AvatarError as exc:
+                    manifest.append(
+                        {
+                            "ref": target.canonical_ref,
+                            "kind": target.kind,
+                            "status": "unavailable",
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+                except Exception as exc:
+                    manifest.append(
+                        {
+                            "ref": target.canonical_ref,
+                            "kind": target.kind,
+                            "status": "unavailable",
+                            "error": _safe_error(exc, "拉取头像失败"),
+                        }
+                    )
+                    continue
+                try:
+                    if mode == "original_file":
+                        sem_name = avatar_semantic_filename(
+                            target.kind, target.target_id, cached.ext
+                        )
+                        component = File(name=sem_name, file=str(cached.file_path))
+                    else:
+                        component = Image.fromFileSystem(str(cached.file_path))
+                    message_id = await _send_component(event, component)
+                except Exception as exc:
+                    logger.error(
+                        "avatar forwarding failed ref=%s",
+                        target.canonical_ref,
+                        exc_info=True,
+                    )
+                    manifest.append(
+                        {
+                            "ref": target.canonical_ref,
+                            "kind": target.kind,
+                            "status": "send_failed",
+                            "error": _safe_error(exc, "发送失败"),
+                        }
+                    )
+                    continue
+                sent += 1
+                manifest.append(
+                    {
+                        "ref": target.canonical_ref,
+                        "kind": target.kind,
+                        "status": "sent",
+                        "delivery": mode,
+                        "message_id": message_id,
+                        "sha256": cached.blob_hash,
+                        "is_animated": cached.is_animated,
+                        "verified": target.verified,
+                    }
+                )
+                continue
+
+            lookup: ImageLookup = item
             if lookup.image is None:
                 manifest.append(
                     {
@@ -387,7 +594,9 @@ class GroupContextImageLocatorPlugin(star.Star):
                 }
             )
 
-        payload = {"delivery": mode, "sent": sent, "results": manifest}
+        payload: dict[str, Any] = {"delivery": mode, "sent": sent, "results": manifest}
+        if truncated:
+            payload["truncated"] = True
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
             structuredContent=payload,
@@ -530,11 +739,17 @@ class GroupContextImageLocatorPlugin(star.Star):
 
 
 def _scope_for_event(event: AstrMessageEvent) -> str:
+    gid = str(event.get_group_id() or "").strip()
+    if gid:
+        conv_key = f"g:{gid}"
+    else:
+        sender = str(event.get_sender_id() if hasattr(event, "get_sender_id") else "").strip()
+        conv_key = f"p:{sender}"
     raw_scope = "\0".join(
         (
             str(event.get_platform_id() or event.get_platform_name()),
             str(event.get_self_id()),
-            str(event.get_group_id()),
+            conv_key,
         )
     )
     return hashlib.sha256(raw_scope.encode("utf-8")).hexdigest()
@@ -573,42 +788,71 @@ def _normalize_refs(refs: list[str] | Any) -> list[str]:
         return []
     normalized: list[str] = []
     for value in refs:
-        ref = str(value).strip().lower()
+        ref = str(value).strip().replace("：", ":").lower()
         if not ref:
             continue
-        # Models sometimes preserve only the compact suffix shown beside an
-        # image.  Both spellings denote the same locator; canonicalize once at
-        # the tool boundary instead of duplicating lookup branches downstream.
-        if LOCATOR_SUFFIX_RE.fullmatch(ref):
+        if ref.startswith("qq_avatar:"):
+            target = ref[len("qq_avatar:") :].strip().lstrip("@").strip()
+            ref = f"qq_avatar:{target}"
+        elif ref.startswith("group_avatar:"):
+            target = ref[len("group_avatar:") :].strip().lstrip("@").strip()
+            ref = f"group_avatar:{target}"
+        elif LOCATOR_SUFFIX_RE.fullmatch(ref):
+            # Models sometimes preserve only the compact suffix shown beside an
+            # image.  Both spellings denote the same locator; canonicalize once at
+            # the tool boundary instead of duplicating lookup branches downstream.
             ref = f"ctximg:{ref}"
         normalized.append(ref)
     return normalized
 
 
-def _request_contains_locator(req: ProviderRequest) -> bool:
+def _request_contains_locator(
+    req: ProviderRequest, *, allow_avatar_keywords: bool = False
+) -> bool:
     values = [
         getattr(req, "prompt", None),
         getattr(req, "contexts", None),
         getattr(req, "extra_user_content_parts", None),
     ]
-    return any(_value_contains_locator(value) for value in values)
+    return any(
+        _value_contains_locator(value, allow_avatar_keywords=allow_avatar_keywords)
+        for value in values
+    )
 
 
-def _value_contains_locator(value: Any, depth: int = 0) -> bool:
+def _value_contains_locator(
+    value: Any, depth: int = 0, *, allow_avatar_keywords: bool = False
+) -> bool:
     if depth > 8 or value is None:
         return False
     if isinstance(value, str):
-        return bool(LOCATOR_RE.search(value))
+        if LOCATOR_RE.search(value):
+            return True
+        return allow_avatar_keywords and text_mentions_avatar(value)
     if isinstance(value, dict):
-        return any(_value_contains_locator(item, depth + 1) for item in value.values())
+        return any(
+            _value_contains_locator(
+                item, depth + 1, allow_avatar_keywords=allow_avatar_keywords
+            )
+            for item in value.values()
+        )
     if isinstance(value, (list, tuple)):
-        return any(_value_contains_locator(item, depth + 1) for item in value)
+        return any(
+            _value_contains_locator(
+                item, depth + 1, allow_avatar_keywords=allow_avatar_keywords
+            )
+            for item in value
+        )
     text = getattr(value, "text", None)
     if isinstance(text, str):
-        return bool(LOCATOR_RE.search(text))
+        if LOCATOR_RE.search(text):
+            return True
+        return allow_avatar_keywords and text_mentions_avatar(text)
     content = getattr(value, "content", None)
     if content is not None and content is not value:
-        return _value_contains_locator(content, depth + 1)
+        return _value_contains_locator(
+            content, depth + 1, allow_avatar_keywords=allow_avatar_keywords
+        )
     return False
 
 

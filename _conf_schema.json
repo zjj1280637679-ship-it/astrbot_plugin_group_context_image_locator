@@ -40,5 +40,17 @@
     "type": "int",
     "default": 3600,
     "hint": "仅清理本插件到期或超出空间配额的原图记录。"
+  },
+  "enable_qq_avatar": {
+    "description": "启用 QQ 用户头像与群头像查看/发送能力",
+    "type": "bool",
+    "default": true,
+    "hint": "允许 qq_context_image 接受 qq_avatar:* 与 group_avatar:* 引用，拉取高清头像供模型查看或原图发送。"
+  },
+  "avatar_cache_ttl_seconds": {
+    "description": "头像内存缓存有效期（秒）",
+    "type": "int",
+    "default": 300,
+    "hint": "范围 30 到 3600；到期后重新拉取以感知换头像，磁盘仅存内容寻址哈希文件，不落明文 QQ/群号。"
   }
 }

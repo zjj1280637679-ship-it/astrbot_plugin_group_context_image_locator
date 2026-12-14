@@ -2,6 +2,18 @@
 
 本项目采用语义化版本。
 
+## [0.3.0] - 2026-12-15
+
+### Added
+
+- `qq_context_image` 新增 `qq_avatar:sender|self|reply|at|<5-11位QQ号>` 与 `group_avatar:current|<5-12位群号>` 头像查看与原图发送能力（支持与 `ctximg:` 混排保序）。
+- 新增独立 `avatar.py` 模块（零写入 `store.py` SQLite），实现内容寻址磁盘缓存（无明文 QQ/群号）、纯字节多帧 GIF 检测与 `enable_qq_avatar` / `avatar_cache_ttl_seconds` 配置项。
+
+### Security
+
+- 全链路零信任 SSRF 防线：强制 HTTPS + 443 + `qlogo.cn` 白名单逐跳校验（最多 2 跳）、流式 8 MiB 上限、魔数强校验、会话频控与并发去重。
+- 落地群聊/私聊普通用户与超管分层权限矩阵（前置 NapCat 群成员/群存在性校验），并修复私聊 `_scope_for_event` 作用域碰撞。
+
 ## [0.2.0] - 2026-08-07
 
 ### Added
